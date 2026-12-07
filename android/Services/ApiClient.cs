@@ -13,6 +13,8 @@ public sealed class ApiClient : IDisposable
     private string? _accessToken;
     private string? _csrfToken;
     private bool _disposed;
+    private bool _sessionRestored;
+    private readonly object _initLock = new();
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -31,18 +33,37 @@ public sealed class ApiClient : IDisposable
         {
             Timeout = TimeSpan.FromSeconds(30)
         };
-        RestoreSession();
+        // Delay session restore to avoid timing issues with Android initialization
+        _sessionRestored = false;
     }
 
     private string BaseUrl => ApiConfig.BaseUrl.TrimEnd('/');
 
+    private void EnsureSessionRestored()
+    {
+        if (_sessionRestored) return;
+        lock (_initLock)
+        {
+            if (_sessionRestored) return;
+            RestoreSession();
+            _sessionRestored = true;
+        }
+    }
+
     private void RestoreSession()
     {
-        _accessToken = SecureStore.GetAccessToken();
-        var saved = Preferences.Default.Get<string?>("nexsync_refresh_cookie", null);
-        if (!string.IsNullOrEmpty(saved))
+        try
         {
-            try { _cookies.Add(new Uri(BaseUrl + "/"), new Cookie("refreshToken", saved) { Path = "/api" }); } catch { }
+            _accessToken = SecureStore.GetAccessToken();
+            var saved = Preferences.Default.Get<string?>("nexsync_refresh_cookie", null);
+            if (!string.IsNullOrEmpty(saved))
+            {
+                try { _cookies.Add(new Uri(BaseUrl + "/"), new Cookie("refreshToken", saved) { Path = "/api" }); } catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[ApiClient] RestoreSession failed: {ex.Message}");
         }
     }
 
@@ -50,6 +71,7 @@ public sealed class ApiClient : IDisposable
     {
         try
         {
+            EnsureSessionRestored();
             var uri = ResolveUri("api/auth");
             var c = _cookies.GetCookies(uri)["refreshToken"] ?? _cookies.GetCookies(new Uri(BaseUrl + "/"))["refreshToken"];
             if (c is not null && !string.IsNullOrEmpty(c.Value))
@@ -62,18 +84,32 @@ public sealed class ApiClient : IDisposable
     {
         try
         {
+            EnsureSessionRestored();
             foreach (Cookie c in _cookies.GetCookies(new Uri(BaseUrl + "/")))
                 c.Expired = true;
         }
         catch { }
-        Preferences.Default.Remove("nexsync_refresh_cookie");
+        try
+        {
+            Preferences.Default.Remove("nexsync_refresh_cookie");
+        }
+        catch { }
     }
 
-    public string? AccessToken => _accessToken;
+    public string? AccessToken
+    {
+        get
+        {
+            EnsureSessionRestored();
+            return _accessToken;
+        }
+    }
+
     public string? CsrfToken => _csrfToken;
 
     public void SetAccessToken(string? token)
     {
+        EnsureSessionRestored();
         _accessToken = token;
         SecureStore.SetAccessToken(token);
     }
@@ -108,6 +144,8 @@ public sealed class ApiClient : IDisposable
     private async Task<HttpResponseMessage> SendWithAuthAsync(
         HttpRequestMessage request, bool allowRefresh, CancellationToken ct)
     {
+        EnsureSessionRestored();
+        
         if (!string.IsNullOrEmpty(_accessToken) && request.Headers.Authorization is null)
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
 
@@ -250,6 +288,7 @@ public sealed class ApiClient : IDisposable
 
     public void ClearAuth()
     {
+        EnsureSessionRestored();
         _accessToken = null;
         _csrfToken = null;
         SecureStore.SetAccessToken(null);
